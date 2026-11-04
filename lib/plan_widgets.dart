@@ -2,6 +2,8 @@ import 'package:flutter/material.dart' hide Text;
 
 import 'app_controller.dart';
 import 'models.dart';
+import 'plan_actions.dart';
+import 'plan_organization.dart';
 import 'l10n/ui_text.dart';
 import 'plan_editor.dart';
 import 'tag_summary.dart';
@@ -33,6 +35,14 @@ class PlanCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final node = plan.progress.currentNode;
+    final organization = controller.organizationOf(plan.id);
+    final focused = organization.focusDate == planLocalDate(DateTime.now());
+    final overdue = !plan.progress.completed &&
+        parsePlanLocalDate(plan.targetDate) != null &&
+        plan.targetDate.compareTo(planLocalDate(DateTime.now())) < 0;
+    final pendingMilestones = plan.milestones.where((item) => !item.completed).toList()
+      ..sort((a, b) => a.date.compareTo(b.date));
+    final completedMilestones = plan.milestones.where((item) => item.completed).length;
     final tasks = controller.tasks
         .where((task) => task.planId == plan.id)
         .toList();
@@ -91,6 +101,9 @@ class PlanCard extends StatelessWidget {
                       ),
                     ),
                   ),
+                  if (organization.favorite)
+                    const Padding(padding: EdgeInsets.only(left: 6),
+                      child: Icon(Icons.star, size: 16, color: Colors.amber)),
                   if (node != null) const SizedBox(width: 8),
                   if (node != null)
                     if (detailedMode)
@@ -114,8 +127,23 @@ class PlanCard extends StatelessWidget {
                           fontWeight: FontWeight.w600,
                         ),
                       ),
+                  PlanOrganizationMenu(plan: plan, controller: controller),
                 ],
               ),
+              if (organization.priority > 0 || focused || organization.archived || overdue)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Wrap(spacing: 10, runSpacing: 4, children: [
+                    if (organization.priority > 0)
+                      Text(planPriorityLabel(organization.priority),
+                        style: TextStyle(fontSize: 12, color: organization.priority == 3
+                          ? Theme.of(context).colorScheme.error : Theme.of(context).colorScheme.primary)),
+                    if (focused) const Text('今日专注', style: TextStyle(fontSize: 12)),
+                    if (organization.archived) const Text('已归档', style: TextStyle(fontSize: 12)),
+                    if (overdue) Text('已逾期', style: TextStyle(fontSize: 12,
+                      color: Theme.of(context).colorScheme.error)),
+                  ]),
+                ),
               if (plan.description.trim().isNotEmpty) ...[
                 const SizedBox(height: 8),
                 RawText(
@@ -123,6 +151,22 @@ class PlanCard extends StatelessWidget {
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
+              if (plan.milestones.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                LinearProgressIndicator(
+                  value: completedMilestones / plan.milestones.length,
+                  semanticsLabel: localizeUiText(context, '里程碑'),
+                  semanticsValue: '$completedMilestones/${plan.milestones.length}',
+                ),
+                TextButton(
+                  onPressed: () => showPlanMilestones(context, controller, plan.id),
+                  child: RawText([
+                    '${localizeUiText(context, '里程碑')} $completedMilestones/${plan.milestones.length}',
+                    if (pendingMilestones.isNotEmpty)
+                      '${pendingMilestones.first.date} ${pendingMilestones.first.name}',
+                  ].join(' · '), maxLines: 2, overflow: TextOverflow.ellipsis),
                 ),
               ],
               if (detailedMode &&
@@ -340,12 +384,7 @@ class _EditablePlanCardState extends State<EditablePlanCard> {
     if (_progressUpdating) return;
     setState(() => _progressUpdating = true);
     try {
-      await widget.controller.savePlan(
-        widget.plan.copyWith(
-          progress: widget.plan.progress.copyWith(currentNodeId: nodeId),
-          updatedAt: DateTime.now(),
-        ),
-      );
+      await widget.controller.setPlanProgress(widget.plan.id, nodeId);
     } catch (error) {
       if (context.mounted) _showMessage(context, _errorMessage(error));
     } finally {

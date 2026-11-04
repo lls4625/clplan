@@ -41,6 +41,33 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   late PlanSearchCriteria planSearchCriteria;
   PlanCompletionFilter planFilter = PlanCompletionFilter.unfinished;
   bool openingNotificationTask = false;
+  Timer? _dateRolloverTimer;
+  bool _refreshingDate = false;
+
+  void _scheduleDateRollover() {
+    _dateRolloverTimer?.cancel();
+    final now = DateTime.now();
+    final midnight = DateTime(now.year, now.month, now.day + 1);
+    _dateRolloverTimer = Timer(midnight.difference(now), () {
+      if (!mounted) return;
+      setState(() {});
+      _refreshDateDependentData();
+      _scheduleDateRollover();
+    });
+  }
+
+  Future<void> _refreshDateDependentData() async {
+    if (_refreshingDate) return;
+    _refreshingDate = true;
+    try {
+      await widget.controller.refreshAfterResume();
+    } catch (error) {
+      if (mounted) showAppAlert(context, title: '刷新失败',
+        message: error.toString().replaceFirst('Bad state: ', ''));
+    } finally {
+      _refreshingDate = false;
+    }
+  }
 
   @override
   void initState() {
@@ -51,19 +78,22 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
     developerTipController.onLightFeedback = _showLightTipFeedback;
     statCriteria = StatCriteria.initial();
     planSearchCriteria = PlanSearchCriteria.initial();
+    _scheduleDateRollover();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     developerTipController.dispose();
+    _dateRolloverTimer?.cancel();
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      widget.controller.refreshAfterResume();
+      _scheduleDateRollover();
+      _refreshDateDependentData();
     }
   }
 
@@ -85,6 +115,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
             controller: widget.controller,
             filter: planFilter,
             searchCriteria: planSearchCriteria,
+            onCriteriaChanged: (value) => setState(() => planSearchCriteria = value),
             onFilterChanged: (value) {
               if (value != planFilter) setState(() => planFilter = value);
             },
@@ -264,8 +295,17 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   );
 
   Widget _planSummary() {
-    final plans = widget.controller.plans.where(planFilter.matches).toList();
+    final plans = widget.controller.plans.where(planFilter.matches)
+        .where((plan) => planSearchCriteria.matchesPlan(plan, widget.controller,
+          locale: Localizations.localeOf(context))).toList();
+    final planIds = plans.map((plan) => plan.id).toSet();
     final taskCount = widget.controller.tasks.where((task) {
+      if (task.planId == null) {
+        return planFilter == PlanCompletionFilter.all &&
+            planSearchCriteria.matchesLegacyTask(task, controller: widget.controller,
+              locale: Localizations.localeOf(context));
+      }
+      if (!planIds.contains(task.planId)) return false;
       return switch (planFilter) {
         PlanCompletionFilter.unfinished => !widget.controller.isDone(task),
         PlanCompletionFilter.completed => widget.controller.isDone(task),

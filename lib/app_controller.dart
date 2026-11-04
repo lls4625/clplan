@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 
 import 'app_database.dart';
@@ -5,9 +7,20 @@ import 'alarm_service.dart';
 import 'l10n/preset_text.dart';
 import 'models.dart';
 import 'notification_service.dart';
+import 'plan_organization.dart';
 import 'planning/basic_planning_engine.dart';
 import 'planning/planning_orchestrator.dart';
 import 'planning/unavailable_model_planning_engine.dart';
+
+/// The database commit succeeded; callers must not retry this as a new create.
+class PlanSavedException implements Exception {
+  const PlanSavedException(this.plan, this.cause);
+  final PlanItem plan;
+  final Object cause;
+
+  @override
+  String toString() => '计划已保存，但刷新或提醒同步失败。请重新打开计划，勿重复创建。';
+}
 
 class AppController extends ChangeNotifier {
   AppController(this.db)
@@ -44,6 +57,253 @@ class AppController extends ChangeNotifier {
   int failedAlarmCount = 0;
   String? pendingTaskToOpen;
   String? pendingPlanToOpen;
+  Map<String, dynamic> _planWorkspace = {};
+  bool _planWorkspaceLoaded = false;
+  Future<void> _workspaceWrites = Future<void>.value();
+  Future<void> _reminderWrites = Future<void>.value();
+  Future<void> _reloadReads = Future<void>.value();
+  Future<void>? _dateRefresh;
+
+  PlanOrganization organizationOf(String id) {
+    final items = _planWorkspace['plans'];
+    final item = items is Map ? items[id] : null;
+    return item is Map
+        ? PlanOrganization.fromMap(Map<String, dynamic>.from(item))
+        : const PlanOrganization();
+  }
+
+  Iterable<PlanItem> get activePlans =>
+      plans.where((plan) => !organizationOf(plan.id).archived);
+
+  PlanSortOrder get planSortOrder => PlanSortOrder.values.firstWhere(
+    (value) => value.name == _planWorkspace['sort'],
+    orElse: () => PlanSortOrder.startDate,
+  );
+
+  Map<String, Map<String, dynamic>> get savedPlanViews {
+    final views = _planWorkspace['views'];
+    if (views is! Map) return {};
+    return {
+      for (final entry in views.entries)
+        if (entry.key is String && entry.value is Map)
+          entry.key as String: Map<String, dynamic>.from(entry.value as Map),
+    };
+  }
+
+  // Serialize read-modify-write operations so rapid independent actions cannot
+  // overwrite each other's local organization changes. Publish only after save.
+  Future<void> _updatePlanWorkspace(
+    void Function(Map<String, dynamic>) change,
+  ) {
+    final operation = _workspaceWrites.then((_) async {
+      final next = Map<String, dynamic>.from(_planWorkspace);
+      change(next);
+      await db.savePreference('plan_workspace_v1', jsonEncode(next));
+      _planWorkspace = next;
+      notifyListeners();
+    });
+    _workspaceWrites = operation.then<void>((_) {}, onError: (Object _) {});
+    return operation;
+  }
+
+  Future<void> updatePlanOrganization(
+    String id, PlanOrganization Function(PlanOrganization) change,
+  ) => _updatePlanWorkspace((state) {
+    if (planById(id) == null) throw StateError('计划不存在。');
+    final items = state['plans'] is Map
+        ? Map<String, dynamic>.from(state['plans'] as Map)
+        : <String, dynamic>{};
+    items[id] = change(organizationOf(id)).toMap();
+    state['plans'] = items;
+  });
+
+  Future<void> setPlanSortOrder(PlanSortOrder order, {bool? reversed}) =>
+      _updatePlanWorkspace((state) {
+        state['sort'] = order.name;
+        if (reversed != null) state['sortReversed'] = reversed;
+      });
+
+  bool get planSortReversed => _planWorkspace['sortReversed'] == true;
+
+  Future<void> setPlanSortReversed(bool reversed) =>
+      _updatePlanWorkspace((state) => state['sortReversed'] = reversed);
+
+  Future<void> savePlanView(String name, Map<String, dynamic> criteria,
+      {bool replace = false}) =>
+      _updatePlanWorkspace((state) {
+        final normalized = name.trim();
+        if (normalized.isEmpty || normalized.characters.length > 30) {
+          throw StateError('视图名称需为 1 至 30 个字符。');
+        }
+        final views = savedPlanViews;
+        if (replace && !views.containsKey(normalized)) {
+          throw StateError('视图不存在。');
+        }
+        if (views.containsKey(normalized) && !replace) {
+          throw StateError('视图名称已存在。');
+        }
+        if (!views.containsKey(normalized) && views.length >= 20) {
+          throw StateError('最多保存 20 个视图。');
+        }
+        views[normalized] = Map<String, dynamic>.from(criteria);
+        state['views'] = views;
+      });
+
+  Future<void> renamePlanView(String oldName, String newName) =>
+      _updatePlanWorkspace((state) {
+        final normalized = newName.trim();
+        if (normalized.isEmpty || normalized.characters.length > 30) {
+          throw StateError('视图名称需为 1 至 30 个字符。');
+        }
+        final views = savedPlanViews;
+        if (!views.containsKey(oldName)) throw StateError('视图不存在。');
+        if (normalized == oldName) return;
+        if (views.containsKey(normalized)) throw StateError('视图名称已存在。');
+        state['views'] = {
+          for (final entry in views.entries)
+            (entry.key == oldName ? normalized : entry.key): entry.value,
+        };
+      });
+
+  Future<void> deletePlanView(String name) =>
+      _updatePlanWorkspace((state) {
+        state['views'] = savedPlanViews..remove(name);
+      });
+
+  int comparePlans(PlanItem a, PlanItem b) {
+    final first = organizationOf(a.id);
+    final second = organizationOf(b.id);
+    final compared = switch (planSortOrder) {
+      PlanSortOrder.startDate => a.startDate.compareTo(b.startDate),
+      PlanSortOrder.targetDate => a.targetDate.compareTo(b.targetDate),
+      PlanSortOrder.priority => second.priority.compareTo(first.priority),
+      PlanSortOrder.updated => b.updatedAt.compareTo(a.updatedAt),
+      PlanSortOrder.name => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+    };
+    if (compared != 0) return planSortReversed ? -compared : compared;
+    final target = a.targetDate.compareTo(b.targetDate);
+    return target != 0 ? target : a.id.compareTo(b.id);
+  }
+
+  Future<void> setPlanMilestoneCompleted(
+    String planId, String milestoneId, bool completed,
+  ) async {
+    await db.setMilestoneCompleted(planId, milestoneId, completed);
+    await reload();
+  }
+
+  Future<void> setPlanProgress(String planId, String nodeId) async {
+    await db.setPlanProgress(planId, nodeId);
+    await reload();
+  }
+
+  Future<void> extendPlanTarget(String id, DateTime target) async {
+    final plan = planById(id);
+    if (plan == null) throw StateError('计划不存在。');
+    final value = planLocalDate(target);
+    if (target.year < 1900 || target.year > 2199) {
+      throw StateError('日期必须在 1900 至 2199 年之间。');
+    }
+    if (plan.progress.completed) throw StateError('已完成计划不能延期。');
+    if (value.compareTo(plan.targetDate) < 0) {
+      throw StateError('新的截止日期不能早于原截止日期。');
+    }
+    if (value == plan.targetDate) return;
+    await db.extendPlanTarget(id, value, expectedTarget: plan.targetDate);
+    try {
+      await reload();
+      await _reconcileReminders();
+    } catch (error) {
+      throw PlanSavedException(plan.copyWith(targetDate: value), error);
+    }
+  }
+
+  Future<PlanItem> createPlanFromStructure(
+    PlanItem source, DateTime start, String name, {
+    bool includeMilestones = true,
+    bool includeRules = true,
+    bool includeTags = true,
+    bool includeContacts = true,
+  }) async {
+    if (planById(source.id) == null) throw StateError('计划不存在。');
+    final now = DateTime.now();
+    final id = 'plan-${now.microsecondsSinceEpoch}';
+    final oldStart = parsePlanLocalDate(source.startDate);
+    if (oldStart == null) throw StateError('计划日期无效，请先修正计划日期。');
+    // UTC calendar dates avoid DST offsets when shifting multi-day plans.
+    final shift = DateTime.utc(start.year, start.month, start.day).difference(
+      DateTime.utc(oldStart.year, oldStart.month, oldStart.day),
+    ).inDays;
+    String shifted(String value) {
+      final date = parsePlanLocalDate(value);
+      if (date == null) throw StateError('计划日期无效，请先修正计划日期。');
+      final result = DateTime.utc(date.year, date.month, date.day + shift);
+      if (result.year < 1900 || result.year > 2199) {
+        throw StateError('复用后的日期必须在 1900 至 2199 年之间。');
+      }
+      return planLocalDate(result);
+    }
+    ProgressSnapshot resetProgress(ProgressSnapshot original, String owner) {
+      final nodes = original.nodes.map((node) => node.copyWith()).toList()
+        ..sort((a, b) => a.sortOrder.compareTo(b.sortOrder));
+      if (nodes.isEmpty) throw StateError('进度模板缺少节点。');
+      final startNode = nodes.firstWhere(
+        (node) => node.kind == ProgressNodeKind.start,
+        orElse: () => nodes.first,
+      );
+      return ProgressSnapshot(
+        instanceId: '$owner-progress',
+        sourceTemplateId: original.sourceTemplateId,
+        templateName: original.templateName,
+        templateNameSource: original.templateNameSource,
+        currentNodeId: '$owner-${startNode.id}',
+        nodes: [
+          for (var i = 0; i < nodes.length; i++)
+            ProgressNode(
+              id: '$owner-${nodes[i].id}', name: nodes[i].name,
+              colorValue: nodes[i].colorValue, kind: nodes[i].kind,
+              sortOrder: i, sourceNodeId: nodes[i].sourceNodeId,
+              nameSource: nodes[i].nameSource,
+            ),
+        ],
+      );
+    }
+    final copy = PlanItem(
+      id: id, name: name.trim(), description: source.description,
+      startDate: shifted(source.startDate), targetDate: shifted(source.targetDate),
+      categoryName: source.categoryName, sourceCategoryId: source.sourceCategoryId,
+      categoryColorValue: source.categoryColorValue,
+      categoryIconName: source.categoryIconName,
+      tags: includeTags ? List.of(source.tags) : [],
+      contacts: includeContacts ? List.of(source.contacts) : [],
+      progress: resetProgress(source.progress, id),
+      calendarDisplayMode: source.calendarDisplayMode, updatedAt: now,
+      milestones: [
+        for (var i = 0; includeMilestones && i < source.milestones.length; i++)
+          PlanMilestone(
+            id: '$id-milestone-$i', name: source.milestones[i].name,
+            date: shifted(source.milestones[i].date),
+            description: source.milestones[i].description,
+            completed: false, sortOrder: i,
+          ),
+      ],
+      rules: [
+        for (var i = 0; includeRules && i < source.rules.length; i++)
+          RecurrenceRule(
+            id: '$id-rule-$i', planId: id, title: source.rules[i].title,
+            description: source.rules[i].description,
+            startDate: shifted(source.rules[i].startDate),
+            endDate: shifted(source.rules[i].endDate),
+            startTime: source.rules[i].startTime,
+            weekdays: Set.of(source.rules[i].weekdays),
+            enabled: source.rules[i].enabled,
+            progress: resetProgress(source.rules[i].progress, '$id-rule-$i'),
+          ),
+      ],
+    );
+    await savePlan(copy);
+    return planById(id) ?? copy;
+  }
 
   Future<void> initialize() async {
     try {
@@ -64,16 +324,40 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> reload() async {
-    statuses = await db.getStatuses();
-    tagDefinitions = _withFixedQuadrantOrder(await db.getTagDefinitions());
-    contacts = await db.getContacts();
-    categoryDefinitions = await db.getCategoryDefinitions();
-    progressTemplates = await db.getProgressTemplates();
-    plans = await db.getPlans();
-    tasks = await db.getTasks();
-    preferences = await db.getPreferences();
-    columns = await db.getColumns();
+  Future<void> reload() {
+    final operation = _reloadReads.then((_) => _reloadNow());
+    _reloadReads = operation.then<void>((_) {}, onError: (Object _) {});
+    return operation;
+  }
+
+  Future<void> _reloadNow() async {
+    await _workspaceWrites;
+    if (!_planWorkspaceLoaded) {
+      final workspace = await db.getPreference('plan_workspace_v1');
+      final decoded = workspace == null ? null : jsonDecode(workspace);
+      _planWorkspace = decoded is Map
+          ? Map<String, dynamic>.from(decoded) : {};
+      _planWorkspaceLoaded = true;
+    }
+    final nextStatuses = await db.getStatuses();
+    final nextTags = _withFixedQuadrantOrder(await db.getTagDefinitions());
+    final nextContacts = await db.getContacts();
+    final nextCategories = await db.getCategoryDefinitions();
+    final nextTemplates = await db.getProgressTemplates();
+    final nextPlans = await db.getPlans();
+    final nextTasks = await db.getTasks();
+    final nextPreferences = await db.getPreferences();
+    final nextColumns = await db.getColumns();
+    // Publish only a completely loaded set; errors retain the last usable UI.
+    statuses = nextStatuses;
+    tagDefinitions = nextTags;
+    contacts = nextContacts;
+    categoryDefinitions = nextCategories;
+    progressTemplates = nextTemplates;
+    plans = nextPlans;
+    tasks = nextTasks;
+    preferences = nextPreferences;
+    columns = nextColumns;
     loading = false;
     error = null;
     notifyListeners();
@@ -958,18 +1242,19 @@ class AppController extends ChangeNotifier {
           )
         : plan.copyWith(clearCompletedAt: true);
     await db.savePlan(normalized);
-    await reload();
-    final activeReminders = normalized.reminderEnabled
-        ? normalized.reminders
-        : const <TaskReminderRule>[];
-    await _reconcileReminders(
-      requestNotificationPermission: activeReminders.any(
-        (item) => item.deliveryType == ReminderDeliveryType.notification,
-      ),
-      requestAlarmPermission: activeReminders.any(
-        (item) => item.deliveryType == ReminderDeliveryType.alarm,
-      ),
-    );
+    try {
+      await reload();
+      final activeReminders = normalized.reminderEnabled
+          ? normalized.reminders : const <TaskReminderRule>[];
+      await _reconcileReminders(
+        requestNotificationPermission: activeReminders.any(
+          (item) => item.deliveryType == ReminderDeliveryType.notification),
+        requestAlarmPermission: activeReminders.any(
+          (item) => item.deliveryType == ReminderDeliveryType.alarm),
+      );
+    } catch (error) {
+      throw PlanSavedException(normalized, error);
+    }
   }
 
   Future<void> deletePlan(String id) async {
@@ -979,16 +1264,33 @@ class AppController extends ChangeNotifier {
     await notifications.cancelTask(id);
     await alarms.cancelOwner('plan', id);
     await db.deletePlan(id);
+    await _updatePlanWorkspace((state) {
+      final items = state['plans'] is Map
+          ? Map<String, dynamic>.from(state['plans'] as Map)
+          : <String, dynamic>{};
+      items.remove(id);
+      state['plans'] = items;
+    });
     await reload();
     await _reconcileReminders();
   }
 
   Future<void> refreshNotifications() => _reconcileReminders();
 
-  Future<void> refreshAfterResume() async {
-    await db.materializeRecurringTasks();
-    await reload();
-    await _reconcileReminders();
+  Future<void> refreshAfterResume() {
+    if (_dateRefresh != null) return _dateRefresh!;
+    // Also rebuild independent day routes and open milestone sheets immediately.
+    notifyListeners();
+    late final Future<void> refresh;
+    refresh = (() async {
+      await db.materializeRecurringTasks();
+      await reload();
+      await _reconcileReminders();
+    })().whenComplete(() {
+      if (identical(_dateRefresh, refresh)) _dateRefresh = null;
+    });
+    _dateRefresh = refresh;
+    return refresh;
   }
 
   Future<bool> requestReminderPermission() async {
@@ -1021,6 +1323,18 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> _reconcileReminders({
+    bool requestNotificationPermission = false,
+    bool requestAlarmPermission = false,
+  }) {
+    final operation = _reminderWrites.then((_) => _reconcileRemindersNow(
+      requestNotificationPermission: requestNotificationPermission,
+      requestAlarmPermission: requestAlarmPermission,
+    ));
+    _reminderWrites = operation.then<void>((_) {}, onError: (Object _) {});
+    return operation;
+  }
+
+  Future<void> _reconcileRemindersNow({
     bool requestNotificationPermission = false,
     bool requestAlarmPermission = false,
   }) async {

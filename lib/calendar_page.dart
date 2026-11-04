@@ -265,7 +265,7 @@ class CalendarPageState extends State<CalendarPage>
       weeklyCardHeight = weeklyPreferenceHeight;
       weeklyPreferenceHeightSeen = weeklyPreferenceHeight;
     }
-    final allYear = widget.controller.plans
+    final allYear = widget.controller.activePlans
         .where(
           (plan) =>
               plan.startDate.compareTo('$year-12-31') <= 0 &&
@@ -1217,7 +1217,7 @@ class _WeeklyDayCardState extends State<_WeeklyDayCard> {
   @override
   Widget build(BuildContext context) {
     final plans =
-        widget.controller.plans
+        widget.controller.activePlans
             .where((plan) => _planIncludesDate(plan, dateOnly(widget.date)))
             .toList()
           ..sort((a, b) => a.name.compareTo(b.name));
@@ -1447,7 +1447,7 @@ class _CalendarWeekRow extends StatelessWidget {
         final date = DateTime(year, month, day);
         final text = dateOnly(date);
         final plans =
-            controller.plans
+            controller.activePlans
                 .where((plan) => _planIncludesDate(plan, text))
                 .toList()
               ..sort((a, b) => a.name.compareTo(b.name));
@@ -1473,7 +1473,9 @@ class _CalendarWeekRow extends StatelessWidget {
                     context: context,
                     plans: plans,
                     availableHeight: constraints.maxHeight,
+                    availableWidth: constraints.maxWidth,
                     markerSize: markerSize,
+                    completionStyles: completionStyles,
                   );
                   final hiddenPlanCount = plans.length - planLimit;
                   return Column(
@@ -1561,6 +1563,7 @@ class _CalendarWeekRow extends StatelessWidget {
                             plan: plan,
                             style: const TextStyle(fontSize: 8),
                             completionStyles: completionStyles,
+                            monthView: true,
                           ),
                         );
                       }),
@@ -1584,11 +1587,22 @@ class _CalendarWeekRow extends StatelessWidget {
   }
 }
 
+String _calendarMonthPlanTitle(String name) {
+  final characters = name.characters;
+  if (characters.length <= 5) return name;
+  final firstLine = characters.take(5).toString();
+  final secondLine = characters.skip(5).take(5).toString();
+  final suffix = characters.length > 10 ? '…' : '';
+  return '$firstLine\n$secondLine$suffix';
+}
+
 int _calendarPlanLimitForHeight({
   required BuildContext context,
   required List<PlanItem> plans,
   required double availableHeight,
+  required double availableWidth,
   required double markerSize,
+  required Set<PlanCompletionStyle> completionStyles,
 }) {
   if (plans.isEmpty) return 0;
 
@@ -1598,17 +1612,23 @@ int _calendarPlanLimitForHeight({
   final textDirection = Directionality.of(context);
   final locale = Localizations.maybeLocaleOf(context);
 
-  double textHeight(String text, {bool localize = true}) {
+  double textHeight(
+    String text, {
+    bool localize = true,
+    int maxLines = 1,
+    double maxWidth = double.infinity,
+  }) {
     final painter = TextPainter(
       text: TextSpan(
         text: localize ? localizeUiText(context, text) : text,
         style: textStyle,
       ),
-      maxLines: 1,
+      maxLines: maxLines,
+      ellipsis: '…',
       textDirection: textDirection,
       textScaler: textScaler,
       locale: locale,
-    )..layout();
+    )..layout(maxWidth: maxWidth);
     final height = painter.height;
     painter.dispose();
     return height;
@@ -1618,7 +1638,23 @@ int _calendarPlanLimitForHeight({
       .clamp(0.0, double.infinity)
       .toDouble();
   final planHeights = plans
-      .map((plan) => textHeight(plan.name, localize: false) + 5)
+      .map((plan) {
+        final borderExtent =
+            plan.progress.completed &&
+                completionStyles.contains(PlanCompletionStyle.border)
+            ? 1.6
+            : 0.0;
+        return textHeight(
+              _calendarMonthPlanTitle(plan.name),
+              localize: false,
+              maxLines: 2,
+              maxWidth: (availableWidth - 4 - borderExtent)
+                  .clamp(0.0, double.infinity)
+                  .toDouble(),
+            ) +
+            5 +
+            borderExtent;
+      })
       .toList(growable: false);
   final totalPlanHeight = planHeights.fold(0.0, (sum, item) => sum + item);
   if (totalPlanHeight <= contentHeight) return plans.length;
@@ -1645,11 +1681,13 @@ class _CalendarPlanLabel extends StatelessWidget {
     required this.plan,
     required this.style,
     required this.completionStyles,
+    this.monthView = false,
   });
 
   final PlanItem plan;
   final TextStyle? style;
   final Set<PlanCompletionStyle> completionStyles;
+  final bool monthView;
 
   @override
   Widget build(BuildContext context) {
@@ -1675,9 +1713,9 @@ class _CalendarPlanLabel extends StatelessWidget {
           : baseTextStyle.decorationThickness,
     );
     final label = RawText(
-      plan.name,
+      monthView ? _calendarMonthPlanTitle(plan.name) : plan.name,
       textAlign: TextAlign.start,
-      maxLines: 1,
+      maxLines: monthView ? 2 : 1,
       overflow: TextOverflow.ellipsis,
       style: textStyle,
     );
@@ -1723,10 +1761,10 @@ class CalendarDayPage extends StatelessWidget {
         animation: controller,
         builder: (context, _) {
           final plans =
-              controller.plans
+              controller.activePlans
                   .where((plan) => _planIncludesDate(plan, dateText))
                   .toList()
-                ..sort((a, b) => a.name.compareTo(b.name));
+                ..sort(controller.comparePlans);
           return SafeArea(
             child: plans.isEmpty
                 ? Center(

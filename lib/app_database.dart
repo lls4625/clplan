@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
@@ -1278,8 +1280,8 @@ class AppDatabase {
     }).toList();
   }
 
-  Future<List<PlanItem>> getPlans() async {
-    final db = await database;
+  Future<List<PlanItem>> getPlans({DatabaseExecutor? executor}) async {
+    final db = executor ?? await database;
     final planRows = await db.query(
       'plans',
       orderBy: 'start_date, target_date',
@@ -1438,6 +1440,33 @@ class AppDatabase {
     };
   }
 
+  Map<String, Object?> _ruleValues(RecurrenceRule rule, String planId) => {
+    'id': rule.id,
+    'plan_id': planId,
+    'title': rule.title,
+    'description': rule.description,
+    'start_date': rule.startDate,
+    'end_date': rule.endDate,
+    'start_time': rule.startTime,
+    'weekdays': (rule.weekdays.toList()..sort()).join(','),
+    'enabled': rule.enabled ? 1 : 0,
+    'progress_template_id': rule.progress.sourceTemplateId ?? '',
+  };
+
+  String _progressSignature(ProgressSnapshot? progress) => jsonEncode(
+    progress == null ? null : {
+      'template': progress.sourceTemplateId,
+      'name': progress.templateName,
+      'nameSource': progress.templateNameSource.name,
+      'current': progress.currentNodeId,
+      'nodes': [for (final node in progress.nodes) {
+        'id': node.id, 'source': node.sourceNodeId, 'name': node.name,
+        'nameSource': node.nameSource.name, 'color': node.colorValue,
+        'kind': node.kind.name, 'order': node.sortOrder,
+      }],
+    },
+  );
+
   Future<void> savePlan(PlanItem plan) async {
     final db = await database;
     await db.transaction((txn) async {
@@ -1516,20 +1545,32 @@ class AppDatabase {
       }
       final oldRules = await txn.query(
         'recurrence_rules',
-        columns: ['id'],
         where: 'plan_id = ?',
         whereArgs: [plan.id],
       );
+      final snapshots = await _readProgressSnapshots(txn);
+      final nextRules = {for (final rule in plan.rules) rule.id: rule};
+      final changedRuleIds = <String>{};
+      for (final old in oldRules) {
+        final id = old['id']! as String;
+        final next = nextRules[id];
+        final values = next == null ? null : _ruleValues(next, plan.id);
+        if (values == null || values.entries.any((entry) => old[entry.key] != entry.value) ||
+            _progressSignature(snapshots['rule:$id']) != _progressSignature(next?.progress)) {
+          changedRuleIds.add(id);
+        }
+      }
       final today = DateTime.now();
       final todayText =
           '${today.year.toString().padLeft(4, '0')}-${today.month.toString().padLeft(2, '0')}-${today.day.toString().padLeft(2, '0')}';
       final generatedTasks = await txn.query(
         'tasks',
-        columns: ['id'],
+        columns: ['id', 'recurrence_rule_id', 'completed_at'],
         where: 'plan_id = ? AND recurrence_rule_id IS NOT NULL AND detached_from_rule = 0 AND occurrence_date >= ?',
         whereArgs: [plan.id, todayText],
       );
       for (final row in generatedTasks) {
+        if (!changedRuleIds.contains(row['recurrence_rule_id'])) continue;
         final taskId = row['id']! as String;
         final childCount = Sqflite.firstIntValue(
           await txn.rawQuery(
@@ -1537,15 +1578,23 @@ class AppDatabase {
             [taskId],
           ),
         );
-        if ((childCount ?? 0) > 0) {
+        final recordCount = Sqflite.firstIntValue(await txn.rawQuery(
+          'SELECT (SELECT COUNT(*) FROM task_followups WHERE task_id = ?) + '
+          '(SELECT COUNT(*) FROM task_history WHERE task_id = ?)', [taskId, taskId]));
+        final current = snapshots['task:$taskId']?.currentNode;
+        if ((childCount ?? 0) > 0 || (recordCount ?? 0) > 0 ||
+            row['completed_at'] != null ||
+            (current != null && current.kind != ProgressNodeKind.start)) {
           await txn.update(
             'tasks',
-            {'recurrence_rule_id': null, 'detached_from_rule': 1},
+            // Retain the occurrence key so materialization cannot create a
+            // duplicate for an already executed occurrence of the same rule.
+            {'detached_from_rule': 1},
             where: 'id = ?',
             whereArgs: [taskId],
           );
         } else {
-          await _deleteTaskGraph(txn, taskId);
+          await _deleteTaskGraph(txn, taskId, preserveReminderJobs: true);
         }
       }
       for (final oldRule in oldRules) {
@@ -1557,23 +1606,12 @@ class AppDatabase {
         whereArgs: [plan.id],
       );
       for (final rule in plan.rules) {
-        await txn.insert('recurrence_rules', {
-          'id': rule.id,
-          'plan_id': plan.id,
-          'title': rule.title,
-          'description': rule.description,
-          'start_date': rule.startDate,
-          'end_date': rule.endDate,
-          'start_time': rule.startTime,
-          'weekdays': (rule.weekdays.toList()..sort()).join(','),
-          'enabled': rule.enabled ? 1 : 0,
-          'progress_template_id': rule.progress.sourceTemplateId ?? '',
-        });
+        await txn.insert('recurrence_rules', _ruleValues(rule, plan.id));
         await _saveProgressSnapshot(txn, 'rule', rule.id, rule.progress);
       }
       await _saveProgressSnapshot(txn, 'plan', plan.id, plan.progress);
+      await _materializeRecurringTasks(txn, [plan]);
     });
-    await materializeRecurringTasks();
   }
 
   Future<void> deletePlan(String id) async {
@@ -1645,7 +1683,8 @@ class AppDatabase {
     );
   }
 
-  Future<void> _deleteTaskGraph(DatabaseExecutor db, String id) async {
+  Future<void> _deleteTaskGraph(DatabaseExecutor db, String id,
+      {bool preserveReminderJobs = false}) async {
     await db.delete('task_tags', where: 'task_id = ?', whereArgs: [id]);
     await db.delete('task_contacts', where: 'task_id = ?', whereArgs: [id]);
     await db.delete('task_followups', where: 'task_id = ?', whereArgs: [id]);
@@ -1655,20 +1694,31 @@ class AppDatabase {
       where: 'task_id = ?',
       whereArgs: [id],
     );
-    await db.delete('notification_jobs', where: 'task_id = ?', whereArgs: [id]);
-    await db.delete(
-      'alarm_jobs',
-      where: 'owner_type = ? AND owner_id = ?',
-      whereArgs: ['task', id],
-    );
+    // Rebuilding an occurrence must leave its scheduled jobs available for
+    // the subsequent reconciliation to cancel or replace on the platform.
+    if (!preserveReminderJobs) {
+      await db.delete('notification_jobs', where: 'task_id = ?', whereArgs: [id]);
+      await db.delete(
+        'alarm_jobs',
+        where: 'owner_type = ? AND owner_id = ?',
+        whereArgs: ['task', id],
+      );
+    }
     await _deleteProgressSnapshot(db, 'task', id);
     await db.delete('tasks', where: 'id = ?', whereArgs: [id]);
   }
 
   Future<void> materializeRecurringTasks() async {
-    final plans = await getPlans();
     final db = await database;
-    final defaultReminderRows = await db.query(
+    await db.transaction((txn) async {
+      await _materializeRecurringTasks(txn, await getPlans(executor: txn));
+    });
+  }
+
+  Future<void> _materializeRecurringTasks(
+    DatabaseExecutor txn, List<PlanItem> plans,
+  ) async {
+    final defaultReminderRows = await txn.query(
       'app_settings',
       columns: ['value'],
       where: 'key = ?',
@@ -1679,123 +1729,125 @@ class AppDatabase {
         ? -1
         : int.tryParse(defaultReminderRows.first['value']! as String) ?? -1;
     final today = DateTime.now();
-    final windowStart = DateTime(today.year, today.month, today.day);
+    // Iterate UTC calendar dates; local 24-hour increments cross DST unevenly.
+    final windowStart = DateTime.utc(today.year, today.month, today.day);
     final windowEnd = windowStart.add(const Duration(days: 30));
-    final legacyStatuses = await db.query(
+    final legacyStatuses = await txn.query(
       'task_statuses',
       orderBy: 'completed, sort_order',
     );
     final legacyStatusId = legacyStatuses.isEmpty
         ? 'todo'
         : legacyStatuses.first['id']! as String;
-    await db.transaction((txn) async {
-      for (final plan in plans) {
-        for (final rule in plan.rules.where((item) => item.enabled)) {
-          final ruleStart = DateTime.parse(rule.startDate);
-          final ruleEnd = DateTime.parse(rule.endDate);
-          var date = ruleStart.isAfter(windowStart) ? ruleStart : windowStart;
-          final end = ruleEnd.isBefore(windowEnd) ? ruleEnd : windowEnd;
-          while (!date.isAfter(end)) {
-            if (rule.occursOn(date)) {
-              final occurrence =
-                  '${date.year.toString().padLeft(4, '0')}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
-              final exists = Sqflite.firstIntValue(
-                await txn.rawQuery(
-                  'SELECT COUNT(*) FROM tasks WHERE recurrence_rule_id = ? AND occurrence_date = ?',
-                  [rule.id, occurrence],
+    for (final plan in plans) {
+      for (final rule in plan.rules.where((item) => item.enabled)) {
+        final parsedStart = DateTime.parse(rule.startDate);
+        final parsedEnd = DateTime.parse(rule.endDate);
+        final ruleStart = DateTime.utc(parsedStart.year, parsedStart.month, parsedStart.day);
+        final ruleEnd = DateTime.utc(parsedEnd.year, parsedEnd.month, parsedEnd.day);
+        var date = ruleStart.isAfter(windowStart) ? ruleStart : windowStart;
+        final end = ruleEnd.isBefore(windowEnd) ? ruleEnd : windowEnd;
+        while (!date.isAfter(end)) {
+          if (rule.occursOn(date)) {
+            final occurrence =
+                '${date.year.toString().padLeft(4, '0')}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
+            final taskId = 'occurrence-${rule.id}-$occurrence';
+            final exists = Sqflite.firstIntValue(
+              await txn.rawQuery(
+                'SELECT COUNT(*) FROM tasks WHERE id = ? OR '
+                '(recurrence_rule_id = ? AND occurrence_date = ?)',
+                [taskId, rule.id, occurrence],
+              ),
+            );
+            if ((exists ?? 0) == 0) {
+              await txn.insert('tasks', {
+                'id': taskId,
+                'title': rule.title,
+                'description': rule.description,
+                'type': plan.categoryName,
+                'contact': '',
+                'status_id': legacyStatusId,
+                'start_date': occurrence,
+                'start_time': rule.startTime,
+                'reason': '',
+                'completed_at': null,
+                'origin_id': null,
+                'parent_task_id': null,
+                'source_category_id': plan.sourceCategoryId,
+                'category_color_value': plan.categoryColorValue,
+                'category_icon_name': plan.categoryIconName,
+                'plan_id': plan.id,
+                'recurrence_rule_id': rule.id,
+                'occurrence_date': occurrence,
+                'detached_from_rule': 0,
+                'reminder_enabled':
+                    rule.startTime.isNotEmpty && defaultReminderMinutes >= 0
+                    ? 1
+                    : 0,
+                'updated_at': DateTime.now().toIso8601String(),
+              });
+              if (rule.startTime.isNotEmpty && defaultReminderMinutes >= 0) {
+                await txn.insert('task_reminder_rules', {
+                  'id': 'reminder-default-$taskId',
+                  'task_id': taskId,
+                  'rule_type': 'relative_duration',
+                  'offset_minutes': defaultReminderMinutes,
+                  'day_offset': null,
+                  'time_of_day': null,
+                  'absolute_at': null,
+                  'enabled': 1,
+                  'sort_order': 0,
+                });
+              }
+              for (var i = 0; i < plan.tags.length; i++) {
+                final tag = plan.tags[i];
+                await txn.insert('task_tags', {
+                  'task_id': taskId,
+                  'tag': tag.name,
+                  'source_tag_id': tag.sourceTagId,
+                  'color_value': tag.colorValue,
+                  'icon_name': tag.iconName,
+                  'sort_order': i,
+                });
+              }
+              final instanceId = 'task-progress-$taskId';
+              final clonedNodes = rule.progress.nodes
+                  .map(
+                    (node) => ProgressNode(
+                      id: '$instanceId-${node.id}',
+                      name: node.name,
+                      sourceNodeId: node.sourceNodeId ?? node.id,
+                      nameSource: node.nameSource,
+                      colorValue: node.colorValue,
+                      kind: node.kind,
+                      sortOrder: node.sortOrder,
+                    ),
+                  )
+                  .toList();
+              final start = clonedNodes.firstWhere(
+                (node) => node.kind == ProgressNodeKind.start,
+                orElse: () => clonedNodes.first,
+              );
+              await _saveProgressSnapshot(
+                txn,
+                'task',
+                taskId,
+                ProgressSnapshot(
+                  instanceId: instanceId,
+                  sourceTemplateId: rule.progress.sourceTemplateId,
+                  templateName: rule.progress.templateName,
+                  templateNameSource:
+                      rule.progress.templateNameSource,
+                  currentNodeId: start.id,
+                  nodes: clonedNodes,
                 ),
               );
-              if ((exists ?? 0) == 0) {
-                final taskId = 'occurrence-${rule.id}-$occurrence';
-                await txn.insert('tasks', {
-                  'id': taskId,
-                  'title': rule.title,
-                  'description': rule.description,
-                  'type': plan.categoryName,
-                  'contact': '',
-                  'status_id': legacyStatusId,
-                  'start_date': occurrence,
-                  'start_time': rule.startTime,
-                  'reason': '',
-                  'completed_at': null,
-                  'origin_id': null,
-                  'parent_task_id': null,
-                  'source_category_id': plan.sourceCategoryId,
-                  'category_color_value': plan.categoryColorValue,
-                  'category_icon_name': plan.categoryIconName,
-                  'plan_id': plan.id,
-                  'recurrence_rule_id': rule.id,
-                  'occurrence_date': occurrence,
-                  'detached_from_rule': 0,
-                  'reminder_enabled':
-                      rule.startTime.isNotEmpty && defaultReminderMinutes >= 0
-                      ? 1
-                      : 0,
-                  'updated_at': DateTime.now().toIso8601String(),
-                });
-                if (rule.startTime.isNotEmpty && defaultReminderMinutes >= 0) {
-                  await txn.insert('task_reminder_rules', {
-                    'id': 'reminder-default-$taskId',
-                    'task_id': taskId,
-                    'rule_type': 'relative_duration',
-                    'offset_minutes': defaultReminderMinutes,
-                    'day_offset': null,
-                    'time_of_day': null,
-                    'absolute_at': null,
-                    'enabled': 1,
-                    'sort_order': 0,
-                  });
-                }
-                for (var i = 0; i < plan.tags.length; i++) {
-                  final tag = plan.tags[i];
-                  await txn.insert('task_tags', {
-                    'task_id': taskId,
-                    'tag': tag.name,
-                    'source_tag_id': tag.sourceTagId,
-                    'color_value': tag.colorValue,
-                    'icon_name': tag.iconName,
-                    'sort_order': i,
-                  });
-                }
-                final instanceId = 'task-progress-$taskId';
-                final clonedNodes = rule.progress.nodes
-                    .map(
-                      (node) => ProgressNode(
-                        id: '$instanceId-${node.id}',
-                        name: node.name,
-                        sourceNodeId: node.sourceNodeId ?? node.id,
-                        nameSource: node.nameSource,
-                        colorValue: node.colorValue,
-                        kind: node.kind,
-                        sortOrder: node.sortOrder,
-                      ),
-                    )
-                    .toList();
-                final start = clonedNodes.firstWhere(
-                  (node) => node.kind == ProgressNodeKind.start,
-                  orElse: () => clonedNodes.first,
-                );
-                await _saveProgressSnapshot(
-                  txn,
-                  'task',
-                  taskId,
-                  ProgressSnapshot(
-                    instanceId: instanceId,
-                    sourceTemplateId: rule.progress.sourceTemplateId,
-                    templateName: rule.progress.templateName,
-                    templateNameSource:
-                        rule.progress.templateNameSource,
-                    currentNodeId: start.id,
-                    nodes: clonedNodes,
-                  ),
-                );
-              }
             }
-            date = date.add(const Duration(days: 1));
           }
+          date = date.add(const Duration(days: 1));
         }
       }
-    });
+    }
   }
 
   Future<AppPreferences> getPreferences() async {
@@ -1927,7 +1979,10 @@ class AppDatabase {
     await db.transaction((txn) async {
       await txn.insert(
         'tasks',
-        task.toMap(),
+        // Every explicit task save is an edited occurrence. Materialization
+        // inserts directly and never goes through this path.
+        (task.recurrenceRuleId == null
+            ? task : task.copyWith(detachedFromRule: true)).toMap(),
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
       await txn.delete('task_tags', where: 'task_id = ?', whereArgs: [task.id]);
@@ -2274,6 +2329,64 @@ class AppDatabase {
     if (used > 0) return false;
     await db.delete('task_statuses', where: 'id = ?', whereArgs: [id]);
     return true;
+  }
+
+  Future<String?> getPreference(String key) async {
+    final db = await database;
+    final rows = await db.query(
+      'app_settings', columns: ['value'], where: 'key = ?', whereArgs: [key],
+    );
+    return rows.isEmpty ? null : rows.first['value'] as String?;
+  }
+
+  Future<void> setMilestoneCompleted(
+    String planId, String milestoneId, bool completed,
+  ) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final changed = await txn.update(
+        'plan_milestones', {'completed': completed ? 1 : 0},
+        where: 'plan_id = ? AND id = ?', whereArgs: [planId, milestoneId],
+      );
+      if (changed != 1) throw StateError('里程碑不存在。');
+      await txn.update(
+        'plans', {'updated_at': DateTime.now().toIso8601String()},
+        where: 'id = ?', whereArgs: [planId],
+      );
+    });
+  }
+
+  Future<void> setPlanProgress(String planId, String nodeId) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final plans = await txn.query('plans', columns: ['completed_at'],
+        where: 'id = ?', whereArgs: [planId]);
+      final instances = await txn.query('progress_instances', columns: ['id'],
+        where: 'owner_type = ? AND owner_id = ?', whereArgs: ['plan', planId]);
+      if (plans.isEmpty || instances.isEmpty) throw StateError('计划不存在。');
+      final instanceId = instances.first['id'];
+      final nodes = await txn.query('progress_instance_nodes', columns: ['kind'],
+        where: 'instance_id = ? AND id = ?', whereArgs: [instanceId, nodeId]);
+      if (nodes.isEmpty) throw StateError('进度节点已变化，请重新选择。');
+      final now = DateTime.now().toIso8601String();
+      final completed = progressNodeKindFromName(nodes.first['kind'] as String?) == ProgressNodeKind.end;
+      await txn.update('progress_instances', {'current_node_id': nodeId},
+        where: 'id = ?', whereArgs: [instanceId]);
+      await txn.update('plans', {
+        'updated_at': now,
+        'completed_at': completed ? plans.first['completed_at'] ?? now : null,
+      }, where: 'id = ?', whereArgs: [planId]);
+    });
+  }
+
+  Future<void> extendPlanTarget(String id, String targetDate,
+      {required String expectedTarget}) async {
+    final db = await database;
+    final changed = await db.update('plans', {
+      'target_date': targetDate,
+      'updated_at': DateTime.now().toIso8601String(),
+    }, where: 'id = ? AND target_date = ?', whereArgs: [id, expectedTarget]);
+    if (changed != 1) throw StateError('计划不存在或截止日期已经改变。');
   }
 
   Future<void> savePreference(String key, String value) async {

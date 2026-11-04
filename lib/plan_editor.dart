@@ -1257,6 +1257,7 @@ class _PlanEditorState extends State<PlanEditor> {
   );
 
   Future<void> _save() async {
+    if (saving) return;
     if (!(formKey.currentState?.validate() ?? false)) return;
     setState(() => saving = true);
     try {
@@ -1303,6 +1304,12 @@ class _PlanEditorState extends State<PlanEditor> {
       );
       await widget.controller.savePlan(item);
       if (mounted) Navigator.pop(context, true);
+    } on PlanSavedException catch (exception) {
+      if (mounted) {
+        final navigator = Navigator.of(context);
+        navigator.pop(true);
+        showAppAlert(navigator.context, title: '计划已保存', message: exception.toString());
+      }
     } catch (exception) {
       _message(exception.toString().replaceFirst('Bad state: ', ''));
     } finally {
