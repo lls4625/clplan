@@ -1,0 +1,76 @@
+{
+  "sourceLanguage": "zh-Hans",
+  "strings": {
+    "NSAlarmKitUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ClPlan schedules alarms for the plans and tasks you select."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ClPlanは選択した計画とタスクのアラームを設定します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ClPlan은 선택한 계획과 작업의 알람을 예약합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ClPlan 需要为你选择的重要计划和任务设置闹铃提醒。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ClPlan 需要為你選擇的重要計畫和任務設定鬧鈴提醒。"
+          }
+        }
+      }
+    },
+    "NSFaceIDUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Authenticate as the device owner before entering ClPlan or exporting plan and contact data."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ClPlanを開く前、または計画や連絡先データを書き出す前に、デバイス所有者を認証するために使用します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ClPlan에 들어가거나 계획 및 연락처 데이터를 내보내기 전에 기기 소유자를 인증하는 데 사용됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用于在进入 ClPlan 或导出计划和联系人数据前验证设备所有者。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用於在進入 ClPlan 或匯出計畫和聯絡人資料前驗證裝置擁有者。"
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

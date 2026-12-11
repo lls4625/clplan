@@ -624,3 +624,14 @@ app.*.symbols
 /tools/.study-package-stage-bkdu70i9/n4/snapshot/n4/mp3/jm1-N4-p10-L_UTTERANCE-instruction-v2.mp3
 /tools/.study-package-stage-bkdu70i9/n4/snapshot/n4/data.sqlite
 /tools/.study-package-stage-bkdu70i9/n4/zis6MENJ
+
+# Local Xcode and IDE outputs
+xcuserdata/
+*.xcuserstate
+DerivedData/
+.build/
+.build-*/
+*.ipa
+*.dSYM/
+*.mobileprovision
+*.p12
