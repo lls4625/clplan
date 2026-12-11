@@ -94,20 +94,31 @@ struct SettingsFeature: View {
     }
 
     private var calendarSettings: some View {
-        Form {
-            Picker("日历密度", selection: setting("calendar_density", store.preferences["compact"] == "true" ? "small" : "medium")) {
+        let week = CalendarHeightPreference.week
+        return Form {
+            Picker("日历密度", selection: Binding(
+                get: { CalendarHeightPreference.density(in: store.preferences) },
+                set: { store.savePreference("calendar_density", $0) }
+            )) {
                 Text("小").tag("small"); Text("中").tag("medium"); Text("大").tag("large")
             }
-            ForEach([("small", "小", 62.0), ("medium", "中", 82.0), ("large", "大", 102.0)], id: \.0) { key, label, fallback in
+            ForEach([("small", "小"), ("medium", "中"), ("large", "大")], id: \.0) { key, label in
+                let height = CalendarHeightPreference.month(key)
                 Section(store.text(label)) {
-                    Slider(value: decimal("calendar_\(key)_height", fallback, range: 42...150), in: 42...150, step: 1)
+                    Slider(value: calendarHeight(height), in: height.range, step: 1)
                 }
             }
             Section("周视图卡片高度") {
-                Slider(value: decimal("calendar_weekly_card_height", 96, range: 82...280), in: 82...280, step: 1)
-                Button("恢复默认") { store.savePreference("calendar_weekly_card_height", "0") }
+                Slider(value: calendarHeight(week), in: week.range, step: 1)
+                Button("恢复默认") { store.savePreference(week.key, String(week.defaultValue)) }
             }
-        }.navigationTitle("日历")
+        }
+        .navigationTitle("日历")
+    }
+
+    private func calendarHeight(_ preference: CalendarHeightPreference) -> Binding<Double> {
+        Binding(get: { preference.value(in: store.preferences) },
+                set: { store.savePreference(preference.key, String($0)) })
     }
 
     private var completionSettings: some View {
@@ -223,11 +234,6 @@ struct SettingsFeature: View {
                 if await store.authenticate("更改 ClPlan 安全设置") { store.savePreference(key, String(value)) }
             }
         })
-    }
-
-    private func decimal(_ key: String, _ fallback: Double, range: ClosedRange<Double>) -> Binding<Double> {
-        Binding(get: { let value = Double(store.preferences[key] ?? "") ?? fallback; return range.contains(value) ? value : fallback },
-                set: { store.savePreference(key, String($0)) })
     }
 }
 
