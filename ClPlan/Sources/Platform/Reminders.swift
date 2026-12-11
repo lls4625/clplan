@@ -109,7 +109,7 @@ enum ReminderScheduler {
         let obsolete = old.map { String($0.number("notification_id")) }.filter { !permitted || !expected.contains($0) }
         center.removePendingNotificationRequests(withIdentifiers: obsolete)
         let keep = Set(candidates.map(\.requestID))
-        try repository.queue.write { db in
+        try await repository.queue.write { db in
             for entry in old where !keep.contains(entry["request_id"]) {
                 try ClPlanDatabase.remove(db, .notificationJobs, where: "request_id = ?", [entry["request_id"]])
             }
@@ -129,7 +129,9 @@ enum ReminderScheduler {
                 job["last_error"] = "通知编号冲突。"
                 failed = true
             } else {
-                try repository.queue.write { try ClPlanDatabase.save($0, .notificationJobs, job) }
+                try await repository.queue.write { [job] db in
+                    try ClPlanDatabase.save(db, .notificationJobs, job)
+                }
                 let content = UNMutableNotificationContent()
                 content.title = candidate.title
                 content.body = candidate.owner == .task
@@ -151,7 +153,9 @@ enum ReminderScheduler {
                     job["last_error"] = error.localizedDescription
                 }
             }
-            try repository.queue.write { try ClPlanDatabase.save($0, .notificationJobs, job) }
+            try await repository.queue.write { [job] db in
+                try ClPlanDatabase.save(db, .notificationJobs, job)
+            }
         }
         return failed
     }
@@ -168,7 +172,9 @@ enum ReminderScheduler {
             let keep = Set(candidates.map(\.requestID))
             for old in jobs where authorized && !keep.contains(old["request_id"]) {
                 if let id = UUID(uuidString: old["alarm_id"]), scheduled.contains(id) { try manager.cancel(id: id) }
-                try repository.queue.write { try ClPlanDatabase.remove($0, .alarmJobs, where: "alarm_id = ?", [old["alarm_id"]]) }
+                try await repository.queue.write { db in
+                    try ClPlanDatabase.remove(db, .alarmJobs, where: "alarm_id = ?", [old["alarm_id"]])
+                }
             }
             var failed = false
             for candidate in candidates {
@@ -182,7 +188,9 @@ enum ReminderScheduler {
                     "reminder_rule_id": candidate.rule.id, "scheduled_title": candidate.title,
                     "fire_at_utc": LocalDay.timestamp(candidate.fire, utc: true), "state": authorized ? "pending" : "permission_disabled",
                     "last_error": nil, "updated_at": LocalDay.timestamp()])
-                try repository.queue.write { try ClPlanDatabase.save($0, .alarmJobs, job) }
+                try await repository.queue.write { [job] db in
+                    try ClPlanDatabase.save(db, .alarmJobs, job)
+                }
                 guard authorized else { continue }
                 let button = AlarmButton(text: "停止", textColor: .white, systemImageName: "stop.fill")
                 let alert = AlarmPresentation.Alert(title: LocalizedStringResource(stringLiteral: candidate.title), stopButton: button)
@@ -195,7 +203,9 @@ enum ReminderScheduler {
                     job["last_error"] = error.localizedDescription
                     failed = true
                 }
-                try repository.queue.write { try ClPlanDatabase.save($0, .alarmJobs, job) }
+                try await repository.queue.write { [job] db in
+                    try ClPlanDatabase.save(db, .alarmJobs, job)
+                }
             }
             return failed
         }

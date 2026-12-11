@@ -3,7 +3,7 @@ import GRDB
 
 // Entries keep the original column values, including snapshots whose definitions
 // have since changed or been deleted. UI drafts update only their owned fields.
-struct Entry: Identifiable, Equatable {
+struct Entry: Identifiable, Equatable, Sendable {
     var fields: [String: DatabaseValue] = [:]
 
     init(_ values: [String: (any DatabaseValueConvertible)?] = [:]) {

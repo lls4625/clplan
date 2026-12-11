@@ -3,7 +3,7 @@
 ## 原生 iOS 工程（V3）
 
 - 在 Xcode 打开 `ClPlan/ClPlan.xcodeproj`，选择 `ClPlan`。
-- Swift Package Manager 按仓库内的 `Package.resolved` 解析 GRDB 7.12.1。
+- 原生工程从 `ClPlan/Vendor/GRDB.swift` 加载 GRDB 7.12.1，源码固定在上游提交 `ba709ef3c4976c5bde0eea7e997d6a7e31ac1c8d`。
 - 下方和仓库根目录原有 Flutter 文件是旧版入口，与原生工程分开保留。
 
 基于 Flutter 的本地计划与任务管理应用，当前以 iOS 为主要目标平台。

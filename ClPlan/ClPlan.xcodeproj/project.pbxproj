@@ -100,7 +100,7 @@
 			};
 			name = Release;
 		};
-		CA0000000000000000000016 = { isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/groue/GRDB.swift.git"; requirement = { kind = exactVersion; version = 7.12.1; }; };
+		CA0000000000000000000016 = { isa = XCLocalSwiftPackageReference; relativePath = "Vendor/GRDB.swift"; };
 		CA0000000000000000000017 = { isa = XCSwiftPackageProductDependency; package = CA0000000000000000000016; productName = GRDB; };
 		CA0000000000000000000018 = { isa = PBXBuildFile; productRef = CA0000000000000000000017; };
 		CA0000000000000000000020 = { isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };

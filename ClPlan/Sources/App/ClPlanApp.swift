@@ -6,7 +6,6 @@ import UIKit
 struct ClPlanApp: App {
     @UIApplicationDelegateAdaptor(NotificationDelegate.self) private var delegate
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.dynamicTypeSize) private var systemTypeSize
     @State private var store = ClPlanStore()
 
     var body: some Scene {
@@ -35,7 +34,7 @@ struct ClPlanApp: App {
             }
             .environment(store)
             .environment(\.locale, store.locale)
-            .environment(\.dynamicTypeSize, fontSize)
+            .modifier(FamilyTextEnvironment(step: FamilyTextSize.planValue(store.preferences)))
             .preferredColorScheme(colorScheme)
             .tint(ClPlanColor.accent)
             .overlay {
@@ -69,20 +68,6 @@ struct ClPlanApp: App {
         }
     }
 
-    private var fontSize: DynamicTypeSize {
-        let preferences = store.preferences
-        let follow = preferences["follow_system_font_scale"] ?? (["small", "large"].contains(preferences["font"] ?? "") ? "false" : "true")
-        guard follow == "false" else { return systemTypeSize }
-        let scale = Double(preferences["font_scale"] ?? "") ?? (preferences["font"] == "small" ? 0.88 : preferences["font"] == "large" ? 1.14 : 1)
-        switch scale {
-        case ..<0.85: return .xSmall
-        case ..<0.95: return .medium
-        case ..<1.08: return .large
-        case ..<1.17: return .xLarge
-        case ..<1.27: return .xxLarge
-        default: return .xxxLarge
-        }
-    }
 }
 
 enum ClPlanColor {
@@ -96,14 +81,24 @@ enum ClPlanColor {
 struct RootTabs: View {
     @Environment(ClPlanStore.self) private var store
     @State private var selection = 0
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         @Bindable var bindable = store
         TabView(selection: $selection) {
-            NavigationStack { CalendarFeature() }.tabItem { Label("日历", systemImage: "calendar") }.tag(0)
-            NavigationStack { PlansFeature() }.tabItem { Label("计划", systemImage: "checklist") }.tag(1)
-            NavigationStack { StatisticsFeature() }.tabItem { Label("统计", systemImage: "chart.bar.xaxis") }.tag(2)
-            NavigationStack { SettingsFeature() }.tabItem { Label("设置", systemImage: "gearshape") }.tag(3)
+            NavigationStack { CalendarFeature() }.tint(ClPlanColor.accent)
+                .tabItem { BottomTabLabel(title: Text(verbatim: store.text("日历")), symbol: "calendar") }.tag(0)
+            NavigationStack { PlansFeature() }.tint(ClPlanColor.accent)
+                .tabItem { BottomTabLabel(title: Text(verbatim: store.text("计划")), symbol: "checklist") }.tag(1)
+            NavigationStack { StatisticsFeature() }.tint(ClPlanColor.accent)
+                .tabItem { BottomTabLabel(title: Text(verbatim: store.text("统计")), symbol: "chart.bar.xaxis") }.tag(2)
+            NavigationStack { SettingsFeature() }.tint(ClPlanColor.accent)
+                .tabItem { BottomTabLabel(title: Text(verbatim: store.text("设置")), symbol: "gearshape") }.tag(3)
+        }
+        .tint(Color(uiColor: .systemBlue))
+        .background {
+            RootTabBarIconRepair(selectedTab: selection, symbols: ["calendar", "checklist", "chart.bar.xaxis", "gearshape"], scenePhase: scenePhase)
+                .frame(width: 0, height: 0)
         }
         .sheet(item: $bindable.notificationRoute) { route in
             NavigationStack { RecordDetail(route: route).recordNavigation() }
@@ -121,3 +116,143 @@ struct RootTabs: View {
         }
     }
 }
+
+
+
+private struct FamilyTextEnvironment: ViewModifier {
+    let step: Int
+    @Environment(\.dynamicTypeSize) private var systemSize
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.familySystemTextSize, systemSize)
+            .dynamicTypeSize(FamilyTextSize.size(step) ?? systemSize)
+    }
+}
+
+private struct FamilySystemTextSizeKey: EnvironmentKey {
+    static let defaultValue: DynamicTypeSize = .large
+}
+extension EnvironmentValues {
+    var familySystemTextSize: DynamicTypeSize {
+        get { self[FamilySystemTextSizeKey.self] }
+        set { self[FamilySystemTextSizeKey.self] = newValue }
+    }
+}
+
+private struct BottomTabLabel: View {
+    let title: Text
+    let symbol: String
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+
+    var body: some View {
+        Label {
+            title
+        } icon: {
+            if let image = UIImage(systemName: symbol) {
+                Image(uiImage: image.withTintColor(iconColor, renderingMode: .alwaysOriginal))
+                    .renderingMode(.original)
+            }
+        }
+    }
+
+    private var iconColor: UIColor {
+        rootTabNormalIconColor(colorScheme: colorScheme, colorContrast: colorContrast)
+    }
+}
+
+private func rootTabNormalIconColor(colorScheme: ColorScheme, colorContrast: ColorSchemeContrast) -> UIColor {
+    if colorScheme == .dark {
+        return UIColor(red: 0.78, green: 0.80, blue: 0.84, alpha: 1)
+    }
+    return colorContrast == .increased
+        ? UIColor(red: 0.27, green: 0.29, blue: 0.32, alpha: 1)
+        : UIColor(red: 0.36, green: 0.38, blue: 0.41, alpha: 1)
+}
+
+private struct RootTabBarIconRepair: UIViewRepresentable {
+    let selectedTab: Int
+    let symbols: [String]
+    let scenePhase: ScenePhase
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorContrast
+
+    func makeUIView(context: Context) -> RootTabBarIconRepairView {
+        let view = RootTabBarIconRepairView()
+        view.symbols = symbols
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ uiView: RootTabBarIconRepairView, context: Context) {
+        uiView.update(
+            normalIconColor: rootTabNormalIconColor(colorScheme: colorScheme, colorContrast: colorContrast),
+            selectedIconColor: .systemBlue,
+            selectedTab: selectedTab,
+            scenePhase: scenePhase
+        )
+    }
+}
+
+private final class RootTabBarIconRepairView: UIView {
+    var symbols: [String] = []
+    private var normalIconColor = UIColor(red: 0.36, green: 0.38, blue: 0.41, alpha: 1)
+    private var selectedIconColor = UIColor.systemBlue
+    private var refreshRevision = 0
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        refresh()
+    }
+
+    func update(
+        normalIconColor: UIColor,
+        selectedIconColor: UIColor,
+        selectedTab: Int,
+        scenePhase: ScenePhase
+    ) {
+        self.normalIconColor = normalIconColor
+        self.selectedIconColor = selectedIconColor
+        _ = selectedTab
+        _ = scenePhase
+        refresh()
+    }
+
+    private func refresh() {
+        refreshRevision += 1
+        let revision = refreshRevision
+        for delay in [0.0, 0.05, 0.2, 0.6] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.refreshRevision == revision else { return }
+                self.applyIconImages()
+            }
+        }
+    }
+
+    private func applyIconImages() {
+        guard let window,
+              let tabBar = findTabBar(in: window),
+              let items = tabBar.items,
+              items.count == symbols.count else { return }
+
+        for (item, symbol) in zip(items, symbols) {
+            guard let image = UIImage(systemName: symbol) else { continue }
+            item.image = image.withTintColor(normalIconColor, renderingMode: .alwaysOriginal)
+            item.selectedImage = image.withTintColor(selectedIconColor, renderingMode: .alwaysOriginal)
+        }
+    }
+
+    private func findTabBar(in view: UIView) -> UITabBar? {
+        if let tabBar = view as? UITabBar {
+            return tabBar
+        }
+        for subview in view.subviews {
+            if let tabBar = findTabBar(in: subview) {
+                return tabBar
+            }
+        }
+        return nil
+    }
+}
+

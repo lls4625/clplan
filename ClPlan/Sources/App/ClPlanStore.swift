@@ -67,6 +67,22 @@ final class ClPlanStore {
         drainNotifications()
     }
 
+    func setInterfaceFontStep(_ step: Int) {
+        guard FamilyTextSize.valid(step), let repository else { return }
+        let key = "interface_font_step"
+        let value = String(step)
+        guard preferences[key] != value else { return }
+        do {
+            let settings = try repository.queue.write { db in
+                try ClPlanDatabase.set(db, key: key, value: value)
+                return try ClPlanDatabase.records(db, .settings)
+            }
+            data.tables[.settings] = settings
+        } catch {
+            operationError = error.localizedDescription
+        }
+    }
+
     func savePreference(_ key: String, _ value: String) {
         perform(reminders: ["reminder_sound", "default_reminder_minutes", "language"].contains(key)) { db in
             try ClPlanDatabase.set(db, key: key, value: value)
